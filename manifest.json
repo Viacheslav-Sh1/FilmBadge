@@ -1,0 +1,14 @@
+{
+  "enable": true,
+  "dynamic": true,
+  "tree": [
+    "ModInit.cs",
+    "Model.cs",
+    "Store.cs",
+    "Search.cs",
+    "Ratings.cs",
+    "Controller.cs",
+    "Access.cs",
+    "Plugin.cs"
+  ]
+}
