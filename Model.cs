@@ -95,7 +95,7 @@ public class FilmBadgeSettings
     public int ratings_timeout_s { get; set; } = 10;
     public int ratings_cache_h { get; set; } = 72;              // срок хранения рейтинга в кэше клиента, часы
     public int ratings_empty_h { get; set; } = 12;              // срок хранения ответа "рейтингов нет", часы
-    public int ratings_cache_max { get; set; } = 3000;          // сколько карточек хранить в кэше клиента (localStorage)
+    public int ratings_cache_max { get; set; } = 500;          // сколько карточек хранить в кэше клиента (localStorage)
     public int ratings_retry_s { get; set; } = 120;             // пауза клиента при 429/401/403/сетевой ошибке, если сервис не указал свою
     // Источники и порядок в строке: imdb, kp, tmdb. Источник, которого нет в списке, отключён для всех (и скрыт в меню).
     public string ratings_order { get; set; } = "imdb,kp,tmdb";
