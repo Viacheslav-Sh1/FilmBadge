@@ -46,7 +46,6 @@ public static class RatingsServer
     }
 
     static readonly ConcurrentDictionary<string, Rec> cache = new();
-    static readonly SemaphoreSlim gate = new(1, 1);
     static int waiting;
     static long nextAt;                       // не раньше этого момента (мс, Environment.TickCount64) можно идти в kinoapi
     static long blockedUntil;                 // сервис попросил подождать / отклонил ключ (unix, секунды)
@@ -160,6 +159,36 @@ public static class RatingsServer
         return t.ValueKind == JsonValueKind.Number ? t.GetRawText() : t.ValueKind == JsonValueKind.String ? t.GetString() : null;
     }
 
+    // Бан по IP (или иной отказ с причиной) в теле ответа: {"error":{"code":"IP_BANNED","message":"...","details":{"retryAfter":1033,"reason":"..."}}}
+    // true - сервис сообщил, что адрес сервера заблокирован; retryAfter - сколько секунд он просит подождать (0 - не указано)
+    static bool TryParseBan(string content, HttpResponseMessage response, out int retryAfter, out string reason)
+    {
+        retryAfter = 0; reason = null;
+        if (string.IsNullOrWhiteSpace(content)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(content);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("error", out var e) || e.ValueKind != JsonValueKind.Object)
+                return false;
+            string code = e.TryGetProperty("code", out var cd) && cd.ValueKind == JsonValueKind.String ? cd.GetString() : null;
+            if (code == null || code.IndexOf("BANNED", StringComparison.OrdinalIgnoreCase) < 0) return false;
+
+            if (e.TryGetProperty("details", out var d) && d.ValueKind == JsonValueKind.Object)
+            {
+                if (d.TryGetProperty("retryAfter", out var ra))
+                {
+                    if (ra.ValueKind == JsonValueKind.Number) ra.TryGetInt32(out retryAfter);
+                    else if (ra.ValueKind == JsonValueKind.String) int.TryParse(ra.GetString(), out retryAfter);
+                }
+                if (d.TryGetProperty("reason", out var rs) && rs.ValueKind == JsonValueKind.String) reason = rs.GetString();
+            }
+            if (retryAfter <= 0 && response != null && response.Headers.TryGetValues("Retry-After", out var vals))
+                int.TryParse(vals.FirstOrDefault(), out retryAfter);
+            return true;
+        }
+        catch { return false; }
+    }
+
     // 200 - ответ получен (recs содержит карточки, которые вернул сервис); иначе код для клиента и пауза
     static async Task<(int status, int retry, Dictionary<string, Rec> recs)> FetchBatch(List<string> ids, FilmBadgeSettings c)
     {
@@ -175,6 +204,23 @@ public static class RatingsServer
         int code = (int)response.StatusCode;
         Log(c, $"kinoapi HTTP {code}, карточек в запросе {ids.Count}");
 
+        // сервис сообщает остаток лимита (X-RateLimit-Remaining): если он почти исчерпан, следующий запрос откладываем, не дожидаясь 429
+        int guardMs = Math.Max(0, c.ratings_rate_guard_ms);
+        if (guardMs > 0 && response.Headers.TryGetValues("X-RateLimit-Remaining", out var remVals)
+            && int.TryParse(remVals.FirstOrDefault(), out int remaining) && remaining <= 1)
+        {
+            nextAt = Math.Max(nextAt, Environment.TickCount64 + guardMs);
+            Log(c, $"остаток лимита {remaining}, следующий запрос через {guardMs} мс");
+        }
+
+        // адрес сервера заблокирован сервисом (IP_BANNED): ждём ровно сколько он просит (+ запас), а не бьём в него каждые ratings_retry_s
+        if ((code == 429 || code == 403 || code == 401 || code == 503) && TryParseBan(content, response, out int banS, out string banReason))
+        {
+            int pause = banS > 0 ? banS + Math.Max(0, c.ratings_ban_margin_s) : Math.Max(1, c.ratings_retry_s);
+            pause = Math.Min(pause, Math.Max(60, c.ratings_ban_max_s));
+            Console.WriteLine($"FILMBADGE ratings: kinoapi заблокировал IP сервера (HTTP {code}{(string.IsNullOrEmpty(banReason) ? "" : ", " + banReason)}), запросы приостановлены на {pause} с");
+            return (503, pause, null);
+        }
         if (code == 429)
         {
             int ra = 0;
@@ -247,7 +293,112 @@ public static class RatingsServer
         }
     }
 
-    /// <summary>Рейтинги для списка id (movie:123 / tv:45): из кэша, недостающие запрашиваются в kinoapi через очередь.</summary>
+    // ---- накопитель: запросы разных клиентов складываются в общую очередь и уходят в kinoapi пачками ----
+    class Outcome
+    {
+        public Rec rec;                       // null - карточка не получена
+        public int status = 503;              // код для клиента, если rec == null
+        public int retry;                     // через сколько секунд повторить
+    }
+
+    static readonly object qLock = new();
+    static readonly Dictionary<string, TaskCompletionSource<Outcome>> inflight = new();   // id -> ожидающие этого результата
+    static readonly List<string> queued = new();                                           // id, ещё не отправленные в kinoapi
+    static bool workerRunning;
+    static long firstQueuedAt;                // когда в пустую очередь попала первая карточка (мс, TickCount64)
+
+    static async Task Worker(FilmBadgeSettings c)
+    {
+        try
+        {
+            while (true)
+            {
+                int size = Math.Clamp(c.ratings_server_batch, 1, 50);
+                int window = Math.Max(0, c.ratings_server_window_ms);
+
+                // ждём окно накопления, но пачка уходит сразу, как только набралась целиком
+                while (true)
+                {
+                    int n; long started;
+                    lock (qLock) { n = queued.Count; started = firstQueuedAt; }
+                    if (n == 0) break;
+                    if (n >= size || Environment.TickCount64 - started >= window) break;
+                    await Task.Delay(20).ConfigureAwait(false);
+                }
+
+                List<string> part;
+                lock (qLock)
+                {
+                    if (queued.Count == 0) { workerRunning = false; return; }
+                    part = queued.Take(size).ToList();
+                    queued.RemoveRange(0, part.Count);
+                    if (queued.Count > 0) firstQueuedAt = Environment.TickCount64;
+                }
+
+                Outcome fail = null;
+                Dictionary<string, Rec> recs = null;
+                try
+                {
+                    long wait = blockedUntil - Now;
+                    if (wait > 0) fail = new Outcome { status = 503, retry = (int)wait };
+                    else
+                    {
+                        long gap = nextAt - Environment.TickCount64;
+                        if (gap > 0) await Task.Delay((int)gap).ConfigureAwait(false);
+                        nextAt = Environment.TickCount64 + Math.Max(0, c.ratings_server_gap_ms);
+
+                        var (status, retry, got) = await FetchBatch(part, c).ConfigureAwait(false);
+                        if (status == 200) recs = got;
+                        else
+                        {
+                            if (retry > 0) blockedUntil = Now + retry;
+                            fail = new Outcome { status = status, retry = retry };
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("FILMBADGE ratings: ошибка серверного режима: " + ex.Message);
+                    fail = new Outcome { status = 503, retry = Math.Max(1, c.ratings_server_fail_pause_s) };
+                }
+
+                long now = Now;
+                var done = new List<(TaskCompletionSource<Outcome> tcs, Outcome o)>();
+                lock (qLock)
+                {
+                    foreach (var id in part)
+                    {
+                        Outcome o;
+                        if (fail != null) o = fail;
+                        else
+                        {
+                            // сервис не вернул карточку: рейтингов нет (как и в прямом режиме)
+                            var rec = recs != null && recs.TryGetValue(id, out var got) ? got : new Rec { ts = now, e = true };
+                            cache[id] = rec;
+                            dirty = true;
+                            o = new Outcome { rec = rec };
+                        }
+                        if (inflight.Remove(id, out var tcs)) done.Add((tcs, o));
+                    }
+                }
+                foreach (var (tcs, o) in done) tcs.TrySetResult(o);
+            }
+        }
+        catch (Exception ex)
+        {
+            // защита: никого не оставляем ждать вечно
+            Console.WriteLine("FILMBADGE ratings: сбой накопителя: " + ex.Message);
+            var all = new List<TaskCompletionSource<Outcome>>();
+            lock (qLock)
+            {
+                all.AddRange(inflight.Values);
+                inflight.Clear(); queued.Clear(); workerRunning = false;
+            }
+            foreach (var t in all) t.TrySetResult(new Outcome { status = 503, retry = Math.Max(1, c.ratings_server_fail_pause_s) });
+        }
+    }
+
+    /// <summary>Рейтинги для списка id (movie:123 / tv:45): из кэша, недостающие собираются в общую пачку и запрашиваются в kinoapi.</summary>
     public static async Task<Result> Get(List<string> ids, FilmBadgeSettings c)
     {
         EnsureLoaded(c);
@@ -271,48 +422,51 @@ public static class RatingsServer
             return res;
         }
 
-        bool entered = false;
         try
         {
-            entered = await gate.WaitAsync(TimeSpan.FromSeconds(Math.Max(5, c.ratings_timeout_s * 2))).ConfigureAwait(false);
-            if (!entered) { res.status = 429; res.retry = Math.Max(1, c.busy_retry_s); res.unresolved = misses.Count; return res; }
-
-            // пока ждали очередь, другой запрос мог получить эти же карточки
-            var todo = new List<string>();
-            foreach (var id in misses)
+            var waits = new List<(string id, TaskCompletionSource<Outcome> tcs)>();
+            bool start = false;
+            lock (qLock)
             {
-                if (cache.TryGetValue(id, out var r) && Fresh(r, c)) res.recs[id] = r;
-                else todo.Add(id);
+                foreach (var id in misses)
+                {
+                    if (cache.TryGetValue(id, out var r) && Fresh(r, c)) { res.recs[id] = r; continue; }   // успел получить другой запрос
+                    if (!inflight.TryGetValue(id, out var tcs))
+                    {
+                        tcs = new TaskCompletionSource<Outcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        inflight[id] = tcs;
+                        if (queued.Count == 0) firstQueuedAt = Environment.TickCount64;
+                        queued.Add(id);
+                    }
+                    waits.Add((id, tcs));
+                }
+                if (queued.Count > 0 && !workerRunning) { workerRunning = true; start = true; }
             }
+            if (start) _ = Task.Run(() => Worker(c));
+            if (waits.Count == 0) return res;
 
-            int size = Math.Clamp(c.ratings_batch, 1, 50);
-            for (int i = 0; i < todo.Count; i += size)
+            // ждём: окно накопления + пауза между запросами + сам запрос, с запасом
+            int limitS = Math.Max(5, c.ratings_timeout_s * 2) + (Math.Max(0, c.ratings_server_window_ms) / 1000) + 5;
+            var all = Task.WhenAll(waits.Select(w => w.tcs.Task));
+            bool timedOut = await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(limitS))).ConfigureAwait(false) != all;
+
+            int status = 0, retry = 0;
+            foreach (var (id, tcs) in waits)
             {
-                var part = todo.Skip(i).Take(size).ToList();
-
-                long gap = nextAt - Environment.TickCount64;
-                if (gap > 0) await Task.Delay((int)gap).ConfigureAwait(false);
-                nextAt = Environment.TickCount64 + Math.Max(0, c.ratings_server_gap_ms);
-
-                var (status, retry, recs) = await FetchBatch(part, c).ConfigureAwait(false);
-                if (status != 200)
+                if (tcs.Task.IsCompletedSuccessfully && tcs.Task.Result.rec != null) { res.recs[id] = tcs.Task.Result.rec; continue; }
+                res.unresolved++;
+                if (tcs.Task.IsCompletedSuccessfully)
                 {
-                    if (retry > 0) blockedUntil = Now + retry;
-                    res.status = res.recs.Count > 0 ? 200 : status;
-                    res.retry = retry;
-                    res.unresolved = todo.Count - i;
-                    return res;
+                    var o = tcs.Task.Result;
+                    if (status == 0 || o.status == 503) status = o.status;
+                    retry = Math.Max(retry, o.retry);
                 }
-
-                long now = Now;
-                foreach (var id in part)
-                {
-                    // сервис не вернул карточку: рейтингов нет (как и в прямом режиме)
-                    var rec = recs.TryGetValue(id, out var got) ? got : new Rec { ts = now, e = true };
-                    cache[id] = rec;
-                    res.recs[id] = rec;
-                }
-                dirty = true;
+                else { if (status == 0) status = 429; retry = Math.Max(retry, Math.Max(1, c.busy_retry_s)); }   // не дождались: карточки останутся в очереди и попадут в кэш
+            }
+            if (res.unresolved > 0)
+            {
+                res.status = res.recs.Count > 0 ? 200 : (status == 0 ? 503 : status);
+                res.retry = retry;
             }
             return res;
         }
@@ -326,7 +480,6 @@ public static class RatingsServer
         }
         finally
         {
-            if (entered) gate.Release();
             Interlocked.Decrement(ref waiting);
         }
     }

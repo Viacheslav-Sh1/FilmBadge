@@ -123,8 +123,13 @@ public class FilmBadgeSettings
     // Запросы к kinoapi идут с сервера через прокси Lampac (ratings_proxy), результаты общие для всех и хранятся в файле кэша.
     public int ratings_per_min { get; set; } = 120;             // запросов /filmbadge/ratings с одного пользователя (или адреса) в минуту
     public RatingsProxyConf ratings_proxy { get; set; } = new RatingsProxyConf();
-    public int ratings_server_gap_ms { get; set; } = 200;       // минимальная пауза между запросами к kinoapi (лимит сервиса 8 запросов в секунду на адрес)
+    public int ratings_server_gap_ms { get; set; } = 300;       // минимальная пауза между запросами к kinoapi (лимит сервиса 8 запросов в секунду на адрес)
+    public int ratings_server_batch { get; set; } = 50;         // сколько карточек сервер собирает в один запрос к kinoapi (1-50, максимум сервиса - 50)
+    public int ratings_server_window_ms { get; set; } = 300;    // сколько мс сервер копит карточки от разных клиентов перед отправкой (0 - сразу); пачка уходит раньше, если набралась
+    public int ratings_rate_guard_ms { get; set; } = 1000;      // пауза перед следующим запросом, если сервис сообщил, что остаток лимита 0-1 (X-RateLimit-Remaining), мс; 0 - выключено
     public int ratings_server_fail_pause_s { get; set; } = 30;  // пауза сервера после разовой ошибки kinoapi или прокси (при отклонённом ключе и 429 пауза длиннее)
+    public int ratings_ban_margin_s { get; set; } = 30;         // запас к паузе, которую назвал сервис при блокировке IP (retryAfter), сек
+    public int ratings_ban_max_s { get; set; } = 3600;          // верхняя граница такой паузы, сек (защита от неверного retryAfter)
     public int ratings_server_queue { get; set; } = 30;         // сколько запросов клиентов может ждать очереди; остальные получают "повторите позже"
     public int ratings_server_cache_max { get; set; } = 50000;  // сколько карточек хранить в серверном кэше
     public int ratings_server_flush_s { get; set; } = 300;      // как часто записывать кэш рейтингов в файл (если были изменения), сек; значение читается при запуске
